@@ -1,246 +1,132 @@
-import express from 'express';
-import http from 'http';
-import { Server } from 'socket.io';
-import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { computeStats, sanitizeLoadout, MELEE, SCORE_LIMIT, PLAYER, BOUNDS, MAX_PLAYERS, TICK_MS, GUN_NAME, rayAABB } from '../public/js/shared.js';
+// ===== DOCK STRIKE shared data (used by BOTH server and client) =====
+export const TICK_MS = 50;
+export const SCORE_LIMIT = 5;
+export const MAX_PLAYERS = 10;
+export const GUN_NAME = 'DK-7 하버 라이플';
+export const PLAYER = { R: 0.36, H: 1.75, HC: 1.15, EYE: 1.62, EYEC: 1.05, STEP: 0.42,
+  WALK: 5.0, SPRINT: 7.4, CROUCH: 2.7, JUMP: 6.0, GRAV: 17, MAXHP: 100 };
+export const BOUNDS = { x0: -49.4, x1: 49.4, z0: -39.4, z1: 19.3 };
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.join(__dirname, '..');
-const TEST = !!process.env.TEST_MODE;
-const RESPAWN_MS = TEST ? 300 : 3000;
-const END_MS = TEST ? 1200 : 9000;
+export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
-// ---------- map data (colliders / spawns exported from Blender) ----------
-let MAP = { colliders: [], spawns: [{ x: 0, y: 0, z: 0, yaw: 0 }] };
-try { MAP = JSON.parse(fs.readFileSync(path.join(ROOT, 'assets/map/map_data.json'), 'utf8')); }
-catch (e) { console.warn('[warn] map_data.json not found, running without colliders'); }
-const SOLID = process.env.TEST_NOCOL ? [] : MAP.colliders.filter(c => c.tag === 'solid');
+export const SLOTS = [
+  { key: 'barrel',    label: '총열' },
+  { key: 'handguard', label: '핸드가드' },
+  { key: 'grip',      label: '손잡이' },
+  { key: 'stock',     label: '개머리판' },
+  { key: 'mag',       label: '탄창' },
+  { key: 'muzzle',    label: '총구' },
+  { key: 'sight',     label: '조준경' },
+];
 
-// ---------- http ----------
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*' }, pingInterval: 10000, pingTimeout: 20000 });
-const rooms = new Map();
-app.disable('x-powered-by');
-app.get('/health', (req, res) => res.json({ ok: true, rooms: rooms.size }));
-app.get('/rooms', (req, res) => res.json([...rooms.values()].map(r => ({ code: r.code, players: r.players.size, max: MAX_PLAYERS, state: r.state }))));
-app.use('/assets', express.static(path.join(ROOT, 'assets'), { maxAge: '1h' }));
-app.use(express.static(path.join(ROOT, 'public')));
+export const DEFAULT_LOADOUT = { barrel: 'std', handguard: 'std', grip: 'std', stock: 'std', mag: 'm30', muzzle: 'none', sight: 'iron' };
 
-// ---------- helpers ----------
-const now = () => Date.now();
-const r2 = v => Math.round(v * 100) / 100;
-const r3 = v => Math.round(v * 1000) / 1000;
-const fin = v => typeof v === 'number' && Number.isFinite(v);
-const vlen = v => Math.hypot(v[0], v[1], v[2]);
-function norm(v) { const l = vlen(v) || 1; return [v[0] / l, v[1] / l, v[2] / l]; }
-function vec3(a) { return Array.isArray(a) && a.length === 3 && a.every(fin) ? [a[0], a[1], a[2]] : null; }
-function safeName(s) { s = String(s || '').replace(/[<>&"'`\\]/g, '').trim().slice(0, 14); return s || 'Player' + (100 + Math.floor(Math.random() * 900)); }
-function safeRoom(s) { s = String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12); return s || 'PUBLIC'; }
-const eyeOf = p => [p.pos[0], p.pos[1] + (p.crouch ? PLAYER.EYEC : PLAYER.EYE), p.pos[2]];
+// mod fields: damage/range/adsTime/reload/rpm (additive) | dmgMul/recoil/hip/ads (multiplicative)
+//             mag/noise/adsMove/sway/zoom (set)
+const P = (name, file, weight, desc, mod = {}, extra = {}) => ({ name, file, weight, desc, mod, ...extra });
 
-function pub(p) {
-  return { id: p.id, name: p.name, loadout: p.loadout, kills: p.kills, deaths: p.deaths, alive: p.alive, hp: p.hp, pos: p.pos, yaw: p.yaw, w: p.w, crouch: p.crouch };
-}
-function scores(room) {
-  return [...room.players.values()].map(p => ({ id: p.id, name: p.name, kills: p.kills, deaths: p.deaths })).sort((a, b) => b.kills - a.kills || a.deaths - b.deaths);
-}
-const sendScores = room => io.to(room.code).emit('scores', scores(room));
+export const PARTS = {
+  barrel: {
+    std:   P('표준 총열 16"', 'barrel_std', 0.55, '기본 총열. 균형 잡힌 성능.', {}, { tip: 0.445 }),
+    long:  P('롱 총열 20"', 'barrel_long', 0.85, '[패시브] 데미지 +4, 사거리 +45m, 반동 -4%. 조준이 +0.02초 느려짐.', { damage: 4, range: 45, adsTime: 0.02, recoil: 0.96 }, { tip: 0.585 }),
+    short: P('숏 총열 10"', 'barrel_short', 0.35, '[패시브] 조준 -0.03초, 정조준 집탄 -20%. 데미지 -4, 사거리 -35m.', { damage: -4, range: -35, adsTime: -0.03, ads: 1.2 }, { tip: 0.325 }),
+  },
+  handguard: {
+    std:  P('표준 레일 핸드가드', 'handguard', 0.45, '[패시브] 반동 -3%.', { recoil: 0.97 }),
+    none: P('핸드가드 제거', null, 0.10, '[패시브] 경량화: 조준 -0.02초. 반동 +8%.', { recoil: 1.08, adsTime: -0.02 }),
+  },
+  grip: {
+    std:  P('표준 권총 그립', 'grip_std', 0.12, '기본 그립.', {}),
+    none: P('그립 제거', null, 0.0, '[패시브] 최경량. 반동 +6%, 지향사격 집탄 -10%.', { recoil: 1.06, hip: 1.1 }),
+  },
+  stock: {
+    std:     P('표준 개머리판', 'stock_std', 0.55, '기본 개머리판.', {}),
+    compact: P('컴팩트 개머리판', 'stock_compact', 0.30, '[패시브] 조준 -0.025초, 가벼움. 반동 +14%.', { recoil: 1.14, adsTime: -0.025 }),
+    heavy:   P('헤비 개머리판', 'stock_heavy', 1.05, '[패시브] 반동 -18%. 조준 +0.035초, 무거움.', { recoil: 0.82, adsTime: 0.035 }),
+    none:    P('개머리판 제거', null, 0.0, '[패시브] 최경량·초고속 조준(-0.04초). 반동 +35%.', { recoil: 1.35, adsTime: -0.04, hip: 1.2 }),
+  },
+  mag: {
+    m20: P('20발 경량 탄창', 'mag_20', 0.45, '[패시브] 장전 -0.35초, 가벼움. 장탄수 20.', { mag: 20, reload: -0.35 }),
+    m30: P('30발 표준 탄창', 'mag_30', 0.62, '기본 탄창. 장탄수 30.', { mag: 30 }),
+    m60: P('60발 대용량 탄창', 'mag_60', 1.35, '[패시브] 장탄수 60. 장전 +0.8초, 조준 +0.015초.', { mag: 60, reload: 0.8, adsTime: 0.015 }),
+  },
+  muzzle: {
+    none: P('총구 장치 없음', null, 0.0, '기본 총구.', {}, { len: 0 }),
+    supp: P('소음기', 'suppressor', 0.55, '[패시브] 발사음 은폐(미니 노출 없음), 반동 -8%. 데미지 -7%, 사거리 -8m.', { dmgMul: 0.93, range: -8, recoil: 0.92, noise: 0, adsTime: 0.012 }, { len: 0.205 }),
+    comp: P('보정기', 'compensator', 0.20, '[패시브] 수직 반동 -18%. 발사음 +40%.', { recoil: 0.82, noise: 1.4 }, { len: 0.06 }),
+  },
+  sight: {
+    iron:     P('아이언 사이트', null, 0.0, '철제 조준기. 가장 빠르고 가볍지만 확대 없음.', { zoom: 1.2 }, { c: 0.0505, adsZ: 0.30, kind: 'iron', label: '1.2x' }),
+    reddot:   P('레드닷 사이트', 'sight_reddot', 0.10, '[패시브] 조준 +0.01초, 지향사격 집탄 -5%.', { adsTime: 0.01, hip: 0.95, zoom: 1.25 }, { c: 0.073, adsZ: 0.26, kind: 'dot', label: '도트 1x' }),
+    holo:     P('홀로그래픽 사이트', 'sight_holo', 0.20, '[패시브] 조준 +0.02초, 정조준 집탄 -8%.', { adsTime: 0.02, ads: 0.92, zoom: 1.3 }, { c: 0.077, adsZ: 0.26, kind: 'holo', label: '홀로 1x' }),
+    acog4x:   P('ACOG 4x', 'sight_acog4x', 0.45, '[패시브] 4배율. 조준 +0.06초, 조준 이동 -10%.', { adsTime: 0.06, zoom: 4, adsMove: 0.62, sway: 0.1 }, { c: 0.079, adsZ: 0.22, kind: 'scope', label: '4x' }),
+    scope6x:  P('6x 정밀 스코프', 'sight_scope6x', 0.60, '[패시브] 6배율. 조준 +0.10초, 조준 이동 -18%, 약한 흔들림.', { adsTime: 0.10, zoom: 6, adsMove: 0.55, sway: 0.4, ads: 0.9 }, { c: 0.084, adsZ: 0.24, kind: 'scope', label: '6x' }),
+    scope8x:  P('8x 마크스맨 스코프', 'sight_scope8x', 0.80, '[패시브] 8배율. 조준 +0.14초, 조준 이동 -30%, 흔들림.', { adsTime: 0.14, zoom: 8, adsMove: 0.45, sway: 0.7, ads: 0.85 }, { c: 0.088, adsZ: 0.26, kind: 'scope', label: '8x' }),
+    scope16x: P('16x 스나이퍼 스코프', 'sight_scope16x', 1.10, '[패시브] 16배율. 조준 +0.22초, 조준 이동 -50%, 강한 흔들림(웅크리면 감소).', { adsTime: 0.22, zoom: 16, adsMove: 0.32, sway: 1.0, ads: 0.75 }, { c: 0.096, adsZ: 0.28, kind: 'scope', label: '16x' }),
+  },
+};
 
-// ---------- spawning ----------
-function spawnPlayer(room, p) {
-  p.loadout = p.pending || p.loadout; p.pending = null;
-  p.stats = computeStats(p.loadout);
-  p.hp = PLAYER.MAXHP; p.alive = true; p.ammo = p.stats.mag; p.reloadingUntil = 0; p.w = 0; p.crouch = false; p.pitch = 0;
-  const others = [...room.players.values()].filter(o => o !== p && o.alive);
-  const list = MAP.spawns && MAP.spawns.length ? MAP.spawns : [{ x: 0, y: 0, z: 0, yaw: 0 }];
-  let best = list[0], bd = -1;
-  for (const s of list) {
-    let md = 1e9;
-    for (const o of others) md = Math.min(md, Math.hypot(o.pos[0] - s.x, o.pos[2] - s.z));
-    md += Math.random() * 8;
-    if (md > bd) { bd = md; best = s; }
+export const MELEE = {
+  1: { id: 'knife',  name: '컴뱃 나이프', file: 'melee_knife',  damage: 42, backstab: 100, range: 2.1, cd: 450, move: 1.07 },
+  2: { id: 'katana', name: '카타나',       file: 'melee_katana', damage: 68, backstab: 100, range: 3.0, cd: 950, move: 0.98 },
+};
+
+export const BASE = { damage: 30, rpm: 660, mag: 30, reload: 2.3, recoil: 1.0, hipSpread: 0.028, adsSpread: 0.0032,
+  adsTime: 0.19, range: 90, headMult: 2.0, noise: 1, adsMove: 0.72, sway: 0, zoom: 1.2 };
+export const BASE_WEIGHT = 3.9;
+const RECEIVER_WEIGHT = 1.65;
+
+export function sanitizeLoadout(lo) {
+  const out = {};
+  for (const { key } of SLOTS) {
+    const id = lo && typeof lo[key] === 'string' ? lo[key] : null;
+    out[key] = id && Object.prototype.hasOwnProperty.call(PARTS[key], id) ? id : DEFAULT_LOADOUT[key];
   }
-  p.pos = [best.x, 0, best.z]; p.yaw = best.yaw; p.protectUntil = now() + 2500; p.lastState = now();
-  io.to(room.code).emit('spawn', { id: p.id, pos: p.pos, yaw: p.yaw, loadout: p.loadout });
-  p.socket.emit('selfspawn', { pos: p.pos, yaw: p.yaw, hp: p.hp, ammo: p.ammo, mag: p.stats.mag, loadout: p.loadout });
+  return out;
 }
 
-// ---------- combat ----------
-function worldBlocked(o, d, maxT) {
-  for (const c of SOLID) { const t = rayAABB(o, d, c.min, c.max, maxT); if (t !== null && t < maxT) return true; }
-  return false;
-}
-function castRay(room, shooter, o, d, max) {
-  let best = { t: max, kind: null };
-  for (const c of SOLID) { const t = rayAABB(o, d, c.min, c.max, best.t); if (t !== null && t < best.t) best = { t, kind: 'world' }; }
-  const tnow = now();
-  for (const v of room.players.values()) {
-    if (v === shooter || !v.alive || tnow < v.protectUntil) continue;
-    const h = v.crouch ? PLAYER.HC : PLAYER.H;
-    const mn = [v.pos[0] - 0.4, v.pos[1], v.pos[2] - 0.4], mx = [v.pos[0] + 0.4, v.pos[1] + h, v.pos[2] + 0.4];
-    const t = rayAABB(o, d, mn, mx, best.t);
-    if (t !== null && t < best.t) { const hy = o[1] + d[1] * t; best = { t, kind: 'player', target: v, head: hy > v.pos[1] + h - 0.3 }; }
+export function computeStats(loIn) {
+  const lo = sanitizeLoadout(loIn);
+  const s = { ...BASE };
+  let weight = RECEIVER_WEIGHT, dmgMul = 1, recoilMul = 1, hipMul = 1, adsMul = 1;
+  for (const { key } of SLOTS) {
+    const p = PARTS[key][lo[key]], m = p.mod || {};
+    weight += p.weight;
+    if (m.damage) s.damage += m.damage;
+    if (m.range) s.range += m.range;
+    if (m.adsTime) s.adsTime += m.adsTime;
+    if (m.reload) s.reload += m.reload;
+    if (m.rpm) s.rpm += m.rpm;
+    if (m.mag) s.mag = m.mag;
+    if (m.dmgMul) dmgMul *= m.dmgMul;
+    if (m.recoil) recoilMul *= m.recoil;
+    if (m.hip) hipMul *= m.hip;
+    if (m.ads) adsMul *= m.ads;
+    if (m.noise !== undefined) s.noise = m.noise;
+    if (m.adsMove !== undefined) s.adsMove = m.adsMove;
+    if (m.sway !== undefined) s.sway = m.sway;
+    if (m.zoom) s.zoom = m.zoom;
   }
-  return best;
+  s.damage = Math.round(s.damage * dmgMul * 10) / 10;
+  s.recoil = BASE.recoil * recoilMul;
+  s.hipSpread = BASE.hipSpread * hipMul;
+  s.adsSpread = BASE.adsSpread * adsMul;
+  s.weight = Math.round(weight * 100) / 100;
+  s.adsTime = Math.max(0.08, s.adsTime * (1 + 0.045 * (weight - BASE_WEIGHT)));   // heavier = slower aim
+  s.moveMult = clamp(1 - 0.034 * (weight - BASE_WEIGHT), 0.8, 1.05);                // heavier = slower walk
+  s.reload = Math.max(1.0, s.reload);
+  return s;
 }
-function applyDamage(room, att, vic, dmg, hs, wname) {
-  vic.hp -= dmg;
-  const dead = vic.hp <= 0;
-  att.socket.emit('hit', { id: vic.id, dmg: Math.round(dmg), hs, hp: Math.max(0, Math.round(vic.hp)), kill: dead });
-  vic.socket.emit('damaged', { from: att.pos, by: att.id, dmg: Math.round(dmg), hp: Math.max(0, Math.round(vic.hp)) });
-  if (dead) {
-    vic.alive = false; vic.deaths++; att.kills++; vic.respawnAt = now() + RESPAWN_MS; vic.reloadingUntil = 0;
-    io.to(room.code).emit('kill', { killer: att.id, victim: vic.id, weapon: wname, hs });
-    sendScores(room);
-    if (att.kills >= SCORE_LIMIT && room.state === 'play') endMatch(room, att);
+
+export function rayAABB(o, d, mn, mx, maxT = Infinity) {
+  let t0 = 0, t1 = maxT;
+  for (let i = 0; i < 3; i++) {
+    const inv = 1 / (d[i] || 1e-9);
+    let a = (mn[i] - o[i]) * inv, b = (mx[i] - o[i]) * inv;
+    if (a > b) { const t = a; a = b; b = t; }
+    if (a > t0) t0 = a;
+    if (b < t1) t1 = b;
+    if (t0 > t1) return null;
   }
+  return t0;
 }
-function endMatch(room, winner) {
-  room.state = 'ended'; room.nextMatchAt = now() + END_MS;
-  io.to(room.code).emit('match_end', { winner: { id: winner.id, name: winner.name }, scores: scores(room), nextIn: END_MS });
-}
-function startMatch(room) {
-  room.state = 'play';
-  for (const p of room.players.values()) { p.kills = 0; p.deaths = 0; spawnPlayer(room, p); }
-  io.to(room.code).emit('match_start', { scores: scores(room) });
-}
-
-// ---------- sockets ----------
-io.on('connection', socket => {
-  let room = null, me = null;
-
-  socket.on('join', (m, ack) => {
-    if (me) return;
-    m = m || {};
-    const code = safeRoom(m.room);
-    let r = rooms.get(code);
-    if (!r) { r = { code, players: new Map(), state: 'play', nextMatchAt: 0 }; rooms.set(code, r); }
-    if (r.players.size >= MAX_PLAYERS) { socket.emit('join_error', 'room_full'); return; }
-    room = r;
-    me = { id: socket.id, socket, name: safeName(m.name), loadout: sanitizeLoadout(m.loadout), pending: null,
-      kills: 0, deaths: 0, alive: false, hp: 0, pos: [0, 0, 0], yaw: 0, pitch: 0, crouch: false, ads: false, w: 0, ammo: 0,
-      reloadingUntil: 0, nextFire: 0, nextMelee: 0, protectUntil: 0, respawnAt: 0, lastState: now(), stats: computeStats(m.loadout) };
-    socket.join(code);
-    r.players.set(me.id, me);
-    socket.emit('welcome', { id: me.id, room: code, limit: SCORE_LIMIT, state: r.state, gun: GUN_NAME,
-      players: [...r.players.values()].filter(p => p !== me).map(pub), scores: scores(r) });
-    socket.to(code).emit('joined', pub(me));
-    spawnPlayer(r, me);
-    sendScores(r);
-    if (typeof ack === 'function') ack(true);
-  });
-
-  socket.on('state', s => {
-    if (!me || !me.alive || !s) return;
-    const p = vec3(s.p); if (!p) return;
-    const t = now(), dt = Math.min(0.5, Math.max(0.01, (t - me.lastState) / 1000)); me.lastState = t;
-    const maxD = 12 * dt + 1.2;
-    if (Math.hypot(p[0] - me.pos[0], p[2] - me.pos[2]) > maxD || Math.abs(p[1] - me.pos[1]) > 12 * dt + 4) {
-      socket.emit('correct', { pos: me.pos }); return;
-    }
-    me.pos = [Math.min(BOUNDS.x1, Math.max(BOUNDS.x0, p[0])), Math.max(0, p[1]), Math.min(BOUNDS.z1, Math.max(BOUNDS.z0, p[2]))];
-    if (fin(s.yaw)) me.yaw = s.yaw;
-    if (fin(s.pitch)) me.pitch = Math.max(-1.6, Math.min(1.6, s.pitch));
-    me.crouch = !!s.cr; me.ads = !!s.ads;
-    const w = s.w | 0;
-    if (w >= 0 && w <= 2) { if (w !== me.w) me.reloadingUntil = 0; me.w = w; }
-  });
-
-  socket.on('shoot', m => {
-    if (!me || !me.alive || room.state !== 'play' || me.w !== 0 || !m) return;
-    const t = now();
-    if (me.reloadingUntil > t || me.ammo <= 0) return;
-    const gap = 60000 / me.stats.rpm;
-    if (t < me.nextFire - gap * 0.5) return;
-    me.nextFire = Math.max(me.nextFire, t - gap * 0.5) + gap;
-    me.ammo--;
-    let o = vec3(m.o), d = vec3(m.d); if (!o || !d || vlen(d) < 0.5) return;
-    d = norm(d);
-    const eye = eyeOf(me);
-    if (Math.hypot(o[0] - eye[0], o[1] - eye[1], o[2] - eye[2]) > 3) o = eye;
-    const hit = castRay(room, me, o, d, 300);
-    const end = [r2(o[0] + d[0] * hit.t), r2(o[1] + d[1] * hit.t), r2(o[2] + d[2] * hit.t)];
-    socket.to(room.code).emit('fire', { id: me.id, o: o.map(r2), d: d.map(r3), end, hit: hit.kind, sup: me.stats.noise === 0, loud: me.stats.noise });
-    if (hit.kind === 'player') {
-      const st = me.stats;
-      let dmg = st.damage * (hit.head ? st.headMult : 1);
-      const dist = hit.t;
-      if (dist > st.range) dmg *= 0.55; else if (dist > st.range * 0.6) dmg *= 1 - 0.3 * (dist - st.range * 0.6) / (st.range * 0.4);
-      applyDamage(room, me, hit.target, Math.max(5, dmg), hit.head, GUN_NAME);
-    }
-  });
-
-  socket.on('melee', m => {
-    if (!me || !me.alive || room.state !== 'play' || !m) return;
-    const M = MELEE[m.w | 0]; if (!M) return;
-    const t = now();
-    if (t < me.nextMelee) return;
-    me.nextMelee = t + M.cd * 0.9; me.w = m.w | 0;
-    socket.to(room.code).emit('swing', { id: me.id, w: me.w });
-    let d = vec3(m.d); if (!d) return; d = norm(d);
-    const eye = eyeOf(me);
-    let best = null, bs = -1;
-    for (const v of room.players.values()) {
-      if (v === me || !v.alive || t < v.protectUntil) continue;
-      const c = [v.pos[0], v.pos[1] + 0.9, v.pos[2]];
-      const to = [c[0] - eye[0], c[1] - eye[1], c[2] - eye[2]], dist = vlen(to);
-      if (dist > M.range + 0.5) continue;
-      const dot = (to[0] * d[0] + to[1] * d[1] + to[2] * d[2]) / (dist || 1);
-      if (dot < 0.55) continue;
-      if (worldBlocked(eye, norm(to), dist)) continue;
-      const sc = dot - dist * 0.02;
-      if (sc > bs) { bs = sc; best = v; }
-    }
-    if (best) {
-      const f = [-Math.sin(best.yaw), -Math.cos(best.yaw)];
-      const al = Math.hypot(d[0], d[2]) || 1;
-      const back = (d[0] / al) * f[0] + (d[2] / al) * f[1] > 0.35;
-      applyDamage(room, me, best, back ? M.backstab : M.damage, back, M.name);
-    }
-  });
-
-  socket.on('reload', () => {
-    if (!me || !me.alive || me.w !== 0) return;
-    const t = now();
-    if (me.reloadingUntil > t || me.ammo >= me.stats.mag) return;
-    me.reloadingUntil = t + me.stats.reload * 1000;
-    io.to(room.code).emit('reload', { id: me.id, dur: me.stats.reload });
-  });
-
-  socket.on('loadout', lo => {
-    if (!me) return;
-    me.pending = sanitizeLoadout(lo);
-    socket.emit('loadout_ok', { loadout: me.pending, stats: computeStats(me.pending) });
-  });
-
-  socket.on('pingx', cb => { if (typeof cb === 'function') cb(); });
-  if (TEST) socket.on('debug_tp', m => { if (me && vec3(m.pos)) { me.pos = m.pos; me.protectUntil = 0; } });
-
-  socket.on('disconnect', () => {
-    if (!room || !me) return;
-    room.players.delete(me.id);
-    io.to(room.code).emit('left', { id: me.id });
-    if (room.players.size === 0) rooms.delete(room.code); else sendScores(room);
-  });
-});
-
-// ---------- game loop ----------
-setInterval(() => {
-  const t = now();
-  for (const room of rooms.values()) {
-    for (const p of room.players.values()) {
-      if (p.reloadingUntil && t >= p.reloadingUntil) { p.reloadingUntil = 0; p.ammo = p.stats.mag; p.socket.emit('ammo', { ammo: p.ammo }); }
-      if (!p.alive && room.state === 'play' && p.respawnAt && t >= p.respawnAt) { p.respawnAt = 0; spawnPlayer(room, p); }
-    }
-    if (room.state === 'ended' && t >= room.nextMatchAt) startMatch(room);
-    if (room.players.size) {
-      io.to(room.code).emit('snap', { t, p: [...room.players.values()].map(p => [p.id, r2(p.pos[0]), r2(p.pos[1]), r2(p.pos[2]), r3(p.yaw), r3(p.pitch), p.crouch ? 1 : 0, p.w, Math.max(0, Math.round(p.hp)), p.alive ? 1 : 0, p.ads ? 1 : 0]) });
-    }
-  }
-}, TICK_MS);
-
-const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log(`[DOCK STRIKE] http://localhost:${PORT}  (colliders: ${SOLID.length}, spawns: ${(MAP.spawns || []).length})`));
