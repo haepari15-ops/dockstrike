@@ -40,7 +40,7 @@ ok(A.ev.hit.length === 2, 'dead player cannot be hit again');
 
 // play to 5 kills
 for (let k = 1; k < 5 && !A.ev.over; k++) {
-  await sleep(2900 > 0 ? 600 : 0);                 // respawn 300ms in TEST_MODE + protection 2.5s
+  await sleep(600);
   await sleep(2500);
   tp(A, [0, 0, 0]); tp(B, [0, 0, -10]); await sleep(150);
   shootAtB(); await sleep(130); shootAtB(); await sleep(200);
@@ -48,6 +48,5 @@ for (let k = 1; k < 5 && !A.ev.over; k++) {
 ok(A.ev.over && A.ev.over.winner.name === 'Alice', 'match ends at 5 kills, Alice wins');
 await sleep(1800);
 ok(A.ev.start >= 1, 'new match starts automatically');
-const bad = { s: A.s };
 A.s.emit('loadout', { sight: 'nope' });
 done();
